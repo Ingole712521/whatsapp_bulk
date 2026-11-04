@@ -1,18 +1,3 @@
-/**
- * Send one WhatsApp message to every number in numbers.txt.
- *
- * 1. Put numbers in numbers.txt (one per line, with country code).
- * 2. Put the message in message.txt.
- * 3. Run: npm run send
- * 4. The first time, scan the QR code with WhatsApp on your phone
- *    (Linked devices -> Link a device).
- *
- * This uses your own WhatsApp account through WhatsApp Web.
- * Sending many messages quickly can get that account restricted.
- * A pause of about 8-13 seconds is used between each send.
- * Only message people who expect to hear from you.
- */
-
 const fs = require("fs");
 const path = require("path");
 const readline = require("readline");
