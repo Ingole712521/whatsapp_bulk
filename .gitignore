@@ -1,0 +1,8 @@
+node_modules/
+.wwebjs_auth/
+.wwebjs_cache/
+send-results.txt
+numbers.xlsx
+*.mp4
+*.mov
+*.avi

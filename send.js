@@ -2,12 +2,16 @@ const fs = require("fs");
 const path = require("path");
 const readline = require("readline");
 const qrcode = require("qrcode-terminal");
+const XLSX = require("xlsx");
 const { Client, LocalAuth } = require("whatsapp-web.js");
 
 const ROOT = __dirname;
-const NUMBERS_FILE = path.join(ROOT, "numbers.txt");
+const NUMBERS_TXT = path.join(ROOT, "numbers.txt");
+const NUMBERS_XLSX = path.join(ROOT, "numbers.xlsx");
+const TEMPLATE_XLSX = path.join(ROOT, "numbers-template.xlsx");
 const MESSAGE_FILE = path.join(ROOT, "message.txt");
 const RESULTS_FILE = path.join(ROOT, "send-results.txt");
+const DEFAULT_VIDEO = path.join(ROOT, "video.mp4");
 
 function readText(filePath) {
   if (!fs.existsSync(filePath)) {
@@ -30,8 +34,8 @@ function normalizeNumber(raw) {
   return digits;
 }
 
-function loadNumbers() {
-  const lines = readText(NUMBERS_FILE).split(/\r?\n/);
+function loadNumbersFromTxt() {
+  const lines = readText(NUMBERS_TXT).split(/\r?\n/);
   const seen = new Set();
   const numbers = [];
   const skipped = [];
@@ -46,10 +50,80 @@ function loadNumbers() {
     }
     if (seen.has(number)) continue;
     seen.add(number);
-    numbers.push(number);
+    numbers.push({ phone: number, name: "", customMessage: "", videoFile: "" });
   }
 
   return { numbers, skipped };
+}
+
+function loadNumbersFromExcel(filePath) {
+  if (!fs.existsSync(filePath)) {
+    return null;
+  }
+
+  const workbook = XLSX.readFile(filePath);
+  const sheetName = workbook.SheetNames[0];
+  const worksheet = workbook.Sheets[sheetName];
+  const jsonData = XLSX.utils.sheet_to_json(worksheet);
+
+  const seen = new Set();
+  const numbers = [];
+  const skipped = [];
+
+  for (const row of jsonData) {
+    const phoneRaw = row.Phone || row.phone || row.Number || row.number || row["Phone Number"] || row["phone_number"];
+    if (!phoneRaw) {
+      skipped.push("Missing phone number in row: " + JSON.stringify(row));
+      continue;
+    }
+
+    const phone = normalizeNumber(phoneRaw);
+    if (!phone) {
+      skipped.push("Invalid phone: " + phoneRaw);
+      continue;
+    }
+
+    if (seen.has(phone)) continue;
+    seen.add(phone);
+
+    numbers.push({
+      phone,
+      name: String(row.Name || row.name || "").trim(),
+      customMessage: String(row.CustomMessage || row.customMessage || row.Message || row.message || "").trim(),
+      videoFile: String(row.VideoFile || row.videoFile || row.Video || row.video || "").trim(),
+    });
+  }
+
+  return { numbers, skipped };
+}
+
+function loadNumbers() {
+  // Try Excel files first
+  const excelFiles = [NUMBERS_XLSX, TEMPLATE_XLSX];
+  for (const excelFile of excelFiles) {
+    const result = loadNumbersFromExcel(excelFile);
+    if (result && result.numbers.length > 0) {
+      console.log(`📊 Loaded ${result.numbers.length} numbers from ${path.basename(excelFile)}`);
+      if (result.skipped.length) {
+        console.log("⚠️  Skipped rows:");
+        result.skipped.forEach((s) => console.log("   - " + s));
+      }
+      return result;
+    }
+  }
+
+  // Fallback to text file
+  if (fs.existsSync(NUMBERS_TXT)) {
+    const result = loadNumbersFromTxt();
+    console.log(`📄 Loaded ${result.numbers.length} numbers from numbers.txt`);
+    if (result.skipped.length) {
+      console.log("⚠️  Skipped lines:");
+      result.skipped.forEach((s) => console.log("   - " + s));
+    }
+    return result;
+  }
+
+  throw new Error("No numbers found. Create numbers.xlsx, numbers-template.xlsx, or numbers.txt");
 }
 
 function loadMessage() {
@@ -132,29 +206,55 @@ async function previewFromPage(text) {
   const match = String(text).match(/https?:\/\/[^\s]+/i);
   if (!match) return null;
   const url = match[0].replace(/[),.;]+$/, "");
-  const response = await fetch(url, {
-    redirect: "follow",
-    signal: AbortSignal.timeout(15000),
-    headers: {
-      "user-agent": "WhatsApp/2.23.20.0",
-    },
-  });
-  const html = await response.text();
-  const titleTag = html.match(/<title[^>]*>([^<]*)<\/title>/i);
-  const logoPath = path.join(ROOT, "logo.jpg");
-  const thumbnail = fs.existsSync(logoPath) ? fs.readFileSync(logoPath).toString("base64") : "";
+  try {
+    const response = await fetch(url, {
+      redirect: "follow",
+      signal: AbortSignal.timeout(15000),
+      headers: {
+        "user-agent": "WhatsApp/2.23.20.0",
+      },
+    });
+    const html = await response.text();
+    const titleTag = html.match(/<title[^>]*>([^<]*)<\/title>/i);
+    const logoPath = path.join(ROOT, "logo.jpg");
+    const thumbnail = fs.existsSync(logoPath) ? fs.readFileSync(logoPath).toString("base64") : "";
+    return {
+      url,
+      title: readMeta(html, "og:title") || (titleTag ? titleTag[1].trim() : ""),
+      description: readMeta(html, "og:description") || readMeta(html, "description"),
+      thumbnail,
+    };
+  } catch (error) {
+    return {
+      url,
+      title: "",
+      description: "",
+      error: error && error.message ? error.message : String(error),
+    };
+  }
+}
+
+function getVideoData(videoPath) {
+  if (!fs.existsSync(videoPath)) {
+    return null;
+  }
+  const stats = fs.statSync(videoPath);
+  const maxSize = 16 * 1024 * 1024; // 16MB limit for WhatsApp
+  if (stats.size > maxSize) {
+    console.log(`⚠️  Video ${path.basename(videoPath)} is ${(stats.size / 1024 / 1024).toFixed(1)}MB - exceeds 16MB limit`);
+    return null;
+  }
   return {
-    url,
-    title: readMeta(html, "og:title") || (titleTag ? titleTag[1].trim() : ""),
-    description: readMeta(html, "og:description") || readMeta(html, "description"),
-    thumbnail,
+    data: fs.readFileSync(videoPath).toString("base64"),
+    mimetype: "video/mp4",
+    filename: path.basename(videoPath),
   };
 }
 
-async function sendOne(client, number, text) {
+async function sendOne(client, number, text, videoData) {
   const logo = loadLogo();
   let pagePreview = null;
-  if (!logo && /https?:\/\/\S+/i.test(text)) {
+  if (!logo && !videoData && /https?:\/\/\S+/i.test(text)) {
     try {
       pagePreview = await previewFromPage(text);
     } catch (error) {
@@ -168,7 +268,7 @@ async function sendOne(client, number, text) {
   }
 
   const result = await withTimeout(
-    client.pupPage.evaluate(async (phone, body, fallback, media) => {
+    client.pupPage.evaluate(async (phone, body, fallback, media, videoMedia) => {
       function pageTimeout(promise, ms, label) {
         return Promise.race([
           promise,
@@ -231,11 +331,12 @@ async function sendOne(client, number, text) {
         const urlMatch = String(body).match(/https?:\/\/[^\s]+/i);
         const url = urlMatch ? urlMatch[0].replace(/[),.;]+$/, "") : "";
         const useImage = Boolean(media && media.data);
+        const useVideo = Boolean(videoMedia && videoMedia.data);
         let card = null;
         let previewKeys = [];
         let previewError = fallback && fallback.error ? fallback.error : "";
 
-        if (!useImage && url) {
+        if (!useImage && !useVideo && url) {
           try {
             const { findLink } = window.require("WALinkify");
             const link = findLink(body) || findLink(url) || url;
@@ -329,7 +430,66 @@ async function sendOne(client, number, text) {
         let sendError = "";
         let msg = null;
         try {
-          if (useImage) {
+          if (useVideo) {
+            // Send video with caption
+            const mediaData = await window.WWebJS.processMediaData(videoMedia, {
+              forceMediaHd: true,
+              sendToChannel: false,
+              sendToStatus: false,
+            });
+            const plain = { caption: body, type: mediaData.type || "video" };
+            [
+              "mimetype",
+              "size",
+              "fullWidth",
+              "fullHeight",
+              "filehash",
+              "encFilehash",
+              "mediaKey",
+              "mediaKeyTimestamp",
+              "directPath",
+              "deprecatedMms3Url",
+              "preview",
+              "uploadhash",
+              "streamingSidecar",
+              "isViewOnce",
+            ].forEach((key) => {
+              const value = mediaData[key];
+              if (value == null || typeof value === "function") return;
+              if (typeof value === "object" && !(value instanceof Uint8Array)) return;
+              plain[key] = value;
+            });
+
+            const { getMaybeMeLidUser, getMaybeMePnUser } = window.require("WAWebUserPrefsMeUser");
+            const from = chat.id.isLid() ? getMaybeMeLidUser() : getMaybeMePnUser();
+            const newId = await window.require("WAWebMsgKey").newId();
+            const newMsgKey = new (window.require("WAWebMsgKey"))({
+              from: from,
+              to: chat.id,
+              id: newId,
+              selfDir: "out",
+            });
+            const message = {
+              ...plain,
+              id: newMsgKey,
+              ack: 0,
+              body: typeof plain.preview === "string" ? plain.preview : "",
+              from: from,
+              to: chat.id,
+              local: true,
+              self: "out",
+              t: parseInt(Date.now() / 1000, 10),
+              isNewMsg: true,
+              type: "video",
+            };
+            const [msgPromise, sendMsgResultPromise] = window
+              .require("WAWebSendMsgChatAction")
+              .addAndSendMsgToChat(chat, message);
+            await msgPromise;
+            await sendMsgResultPromise;
+            msg = window.require("WAWebCollections").Msg.get(newMsgKey._serialized) || message;
+          } else if (useImage) {
+            // Send image with caption
             const mediaData = await window.WWebJS.processMediaData(media, {
               forceMediaHd: true,
               sendToChannel: false,
@@ -387,6 +547,7 @@ async function sendOne(client, number, text) {
             await sendMsgResultPromise;
             msg = window.require("WAWebCollections").Msg.get(newMsgKey._serialized) || message;
           } else {
+            // Send text message (with optional link card)
             msg = await window.WWebJS.sendMessage(chat, body, {
               waitUntilMsgSent: true,
               linkPreview: false,
@@ -425,7 +586,7 @@ async function sendOne(client, number, text) {
           };
         }
 
-        if (!useImage && url && card && renderedTitle !== card.title) {
+        if (!useImage && !useVideo && url && card && renderedTitle !== card.title) {
           return {
             status: "FAIL",
             detail:
@@ -444,13 +605,20 @@ async function sendOne(client, number, text) {
           if (current) ack = current.ack;
         }
 
+        let detail = "";
+        if (useVideo) {
+          detail = "video sent with caption";
+        } else if (useImage) {
+          detail = "image sent with caption";
+        } else if (renderedTitle) {
+          detail = "link card: " + renderedTitle;
+        } else {
+          detail = "text message sent";
+        }
+
         return {
           status: "PENDING",
-          detail: useImage
-            ? "full logo on top, same text underneath"
-            : renderedTitle
-              ? "link card: " + renderedTitle
-              : "no link in the message",
+          detail,
           ack,
           messageId,
         };
@@ -460,8 +628,8 @@ async function sendOne(client, number, text) {
           detail: String(error && error.message ? error.message : error),
         };
       }
-    }, number, text, pagePreview, logo),
-    120000,
+    }, number, text, pagePreview, logo, videoData),
+    180000, // 3 minutes timeout for video upload
     "Sending to " + number
   );
 
@@ -503,15 +671,30 @@ function writeResults(rows) {
   fs.writeFileSync(RESULTS_FILE, body, "utf8");
 }
 
-async function sendAll(client, numbers, message) {
+async function sendAll(client, numbers, defaultMessage, defaultVideoData) {
   const rows = [];
 
   for (let index = 0; index < numbers.length; index += 1) {
-    const number = numbers[index];
-    const label = index + 1 + "/" + numbers.length + " " + number;
+    const recipient = numbers[index];
+    const number = recipient.phone;
+    const label = index + 1 + "/" + numbers.length + " " + number + (recipient.name ? " (" + recipient.name + ")" : "");
+
+    // Use custom message if provided, otherwise default
+    const message = recipient.customMessage || defaultMessage;
+
+    // Use custom video if provided, otherwise default
+    let videoData = defaultVideoData;
+    if (recipient.videoFile) {
+      const customVideoPath = path.join(ROOT, recipient.videoFile);
+      videoData = getVideoData(customVideoPath);
+      if (!videoData) {
+        console.log("⚠️  Custom video not found or too large: " + recipient.videoFile + ", using default");
+        videoData = defaultVideoData;
+      }
+    }
 
     try {
-      const row = await sendOne(client, number, message);
+      const row = await sendOne(client, number, message, videoData);
       console.log(row.status + "  " + label + "  (" + row.detail + ")");
       rows.push(row);
     } catch (error) {
@@ -530,22 +713,32 @@ async function sendAll(client, numbers, message) {
 
 async function main() {
   const { numbers, skipped } = loadNumbers();
-  const message = loadMessage();
+  const defaultMessage = loadMessage();
+
+  // Load default video
+  const defaultVideoData = getVideoData(DEFAULT_VIDEO);
+  if (defaultVideoData) {
+    console.log("📹 Default video loaded: " + path.basename(DEFAULT_VIDEO));
+  } else {
+    console.log("📹 No default video found (video.mp4) - sending text only");
+  }
 
   if (numbers.length === 0) {
     throw new Error(
-      "No numbers found. Add one number per line in numbers.txt, then run again."
+      "No numbers found. Add data to numbers.xlsx, numbers-template.xlsx, or numbers.txt, then run again."
     );
   }
 
   console.log("");
-  console.log("Message:");
+  console.log("📝 Default Message:");
   console.log("----------------------------------------");
-  console.log(message);
+  console.log(defaultMessage);
   console.log("----------------------------------------");
-  console.log("Recipients: " + numbers.length);
-  numbers.forEach((number, index) => {
-    console.log("  " + (index + 1) + ". " + number);
+  console.log("👥 Recipients: " + numbers.length);
+  numbers.forEach((recipient, index) => {
+    const custom = recipient.customMessage ? " [custom msg]" : "";
+    const video = recipient.videoFile ? " [custom video]" : (defaultVideoData ? " [default video]" : "");
+    console.log("  " + (index + 1) + ". " + recipient.phone + (recipient.name ? " - " + recipient.name : "") + custom + video);
   });
   if (skipped.length) {
     console.log("Ignored (not a valid phone number):");
@@ -618,7 +811,7 @@ async function main() {
   await client.initialize();
   await ready;
 
-  const rows = await sendAll(client, numbers, message);
+  const rows = await sendAll(client, numbers, defaultMessage, defaultVideoData);
   writeResults(rows);
 
   const sent = rows.filter((row) => row.status === "SENT").length;
