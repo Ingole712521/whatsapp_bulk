@@ -151,9 +151,8 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-// Pause between recipients. Default is fast (3-6s).
-// Use --safe for the original slow pace (8-13s), which lowers the risk of WhatsApp
-// flagging the account. Use --delay=MIN-MAX (seconds) to set your own range.
+// Conservative pacing is the default. Timing alone cannot prevent account restrictions.
+// Use --delay=MIN-MAX (seconds) only to meet an approved operational policy.
 function getDelayRange() {
   const arg = process.argv.find((a) => a.startsWith("--delay="));
   if (arg) {
@@ -162,8 +161,7 @@ function getDelayRange() {
       return { min: min * 1000, max: max * 1000 };
     }
   }
-  if (process.argv.includes("--safe")) return { min: 8000, max: 13000 };
-  return { min: 3000, max: 6000 };
+  return { min: 8000, max: 13000 };
 }
 const DELAY = getDelayRange();
 
@@ -699,6 +697,7 @@ function writeResults(rows) {
 
 async function sendAll(client, numbers, defaultMessage, defaultVideoData) {
   const rows = [];
+  const videoCache = new Map();
 
   for (let index = 0; index < numbers.length; index += 1) {
     const recipient = numbers[index];
@@ -711,8 +710,9 @@ async function sendAll(client, numbers, defaultMessage, defaultVideoData) {
     // Use custom video if provided, otherwise default
     let videoData = defaultVideoData;
     if (recipient.videoFile) {
-      const customVideoPath = path.join(ROOT, recipient.videoFile);
-      videoData = getVideoData(customVideoPath);
+      const customVideoPath = path.resolve(ROOT, recipient.videoFile);
+      if (!videoCache.has(customVideoPath)) videoCache.set(customVideoPath, getVideoData(customVideoPath));
+      videoData = videoCache.get(customVideoPath);
       if (!videoData) {
         console.log("⚠️  Custom video not found or too large: " + recipient.videoFile + ", using default");
         videoData = defaultVideoData;
@@ -777,9 +777,13 @@ async function main() {
   );
   console.log("");
 
+  if (!process.argv.includes("--confirm-consent")) {
+    throw new Error("Safety check: verify every recipient explicitly opted in, then rerun with --confirm-consent.");
+  }
+
   const skipConfirm = process.argv.includes("--yes");
   if (!skipConfirm) {
-    const answer = await ask('Type YES to send, or anything else to cancel: ');
+    const answer = await ask('Confirm all recipients opted in. Type YES to send, or anything else to cancel: ');
     if (answer.toLowerCase() !== "yes") {
       console.log("Cancelled. Nothing was sent.");
       return;
