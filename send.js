@@ -151,10 +151,30 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+// Pause between recipients. Default is fast (3-6s).
+// Use --safe for the original slow pace (8-13s), which lowers the risk of WhatsApp
+// flagging the account. Use --delay=MIN-MAX (seconds) to set your own range.
+function getDelayRange() {
+  const arg = process.argv.find((a) => a.startsWith("--delay="));
+  if (arg) {
+    const [min, max] = arg.slice("--delay=".length).split("-").map(Number);
+    if (!isNaN(min) && !isNaN(max) && min >= 0 && max >= min) {
+      return { min: min * 1000, max: max * 1000 };
+    }
+  }
+  if (process.argv.includes("--safe")) return { min: 8000, max: 13000 };
+  return { min: 3000, max: 6000 };
+}
+const DELAY = getDelayRange();
+
 function pauseBetweenSends() {
-  const ms = 8000 + Math.floor(Math.random() * 5000);
+  const ms = DELAY.min + Math.floor(Math.random() * (DELAY.max - DELAY.min));
   return sleep(ms);
 }
+
+// Cache so the logo and link previews are read/fetched once, not once per recipient.
+let cachedLogo;
+const previewCache = new Map();
 
 function withTimeout(promise, ms, label) {
   let timer;
@@ -193,13 +213,16 @@ function readMeta(html, property) {
 }
 
 function loadLogo() {
+  if (cachedLogo !== undefined) return cachedLogo;
   const logoPath = path.join(ROOT, "logo.png");
-  if (!fs.existsSync(logoPath)) return null;
-  return {
-    data: fs.readFileSync(logoPath).toString("base64"),
-    mimetype: "image/png",
-    filename: "castlewise.png",
-  };
+  cachedLogo = fs.existsSync(logoPath)
+    ? {
+        data: fs.readFileSync(logoPath).toString("base64"),
+        mimetype: "image/png",
+        filename: "castlewise.png",
+      }
+    : null;
+  return cachedLogo;
 }
 
 async function previewFromPage(text) {
@@ -256,7 +279,10 @@ async function sendOne(client, number, text, videoData) {
   let pagePreview = null;
   if (!logo && !videoData && /https?:\/\/\S+/i.test(text)) {
     try {
-      pagePreview = await previewFromPage(text);
+      if (!previewCache.has(text)) {
+        previewCache.set(text, await previewFromPage(text));
+      }
+      pagePreview = previewCache.get(text);
     } catch (error) {
       pagePreview = {
         url: (text.match(/https?:\/\/[^\s]+/i) || [""])[0],
@@ -558,7 +584,7 @@ async function sendOne(client, number, text, videoData) {
           sendError = String(error && error.stack ? error.stack : error);
         }
 
-        await new Promise((resolve) => setTimeout(resolve, 1500));
+        await new Promise((resolve) => setTimeout(resolve, 500));
         const models = chat.msgs && chat.msgs.getModelsArray ? chat.msgs.getModelsArray() : [];
         const matches = models.filter((item) => textOf(item) === expected);
         const sent = matches.length > beforeBodyCount ? matches[matches.length - 1] : null;
@@ -599,8 +625,8 @@ async function sendOne(client, number, text, videoData) {
         }
 
         const started = Date.now();
-        while (ack < 1 && Date.now() - started < 20000) {
-          await new Promise((resolve) => setTimeout(resolve, 500));
+        while (ack < 1 && Date.now() - started < 8000) {
+          await new Promise((resolve) => setTimeout(resolve, 300));
           const current = window.require("WAWebCollections").Msg.get(messageId);
           if (current) ack = current.ack;
         }
@@ -746,7 +772,9 @@ async function main() {
   }
   console.log("");
   console.log("Each message is sent from your own WhatsApp account.");
-  console.log("There is an 8-13 second pause between people.");
+  console.log(
+    "There is a " + DELAY.min / 1000 + "-" + DELAY.max / 1000 + " second pause between people."
+  );
   console.log("");
 
   const skipConfirm = process.argv.includes("--yes");
